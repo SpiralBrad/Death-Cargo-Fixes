@@ -4,12 +4,18 @@ import hashlib
 import struct
 import zlib
 import argparse
+import atexit
+import os
+import sys
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--no-pause", action="store_true", help="Exit immediately without waiting for a key.")
+parser.add_argument("--no-gamepad-remap", action="store_true",
+                    help="Keep the original face-button order while applying the other gamepad fixes.")
 parser.add_argument("--no-alt-enter", action="store_true", help="Disable the Alt+Enter fullscreen shortcut.")
 parser.add_argument("--no-window-fixes", action="store_true", help="Keep original close and title-bar button behavior.")
 parser.add_argument("--no-menu-keys", action="store_true",
-                    help="Disable fixed menu arrows, Enter and Escape. Keep preset bindings.")
+                    help="Disable fixed menu arrows, Enter, Escape, and Select-as-Escape at character select.")
 parser.add_argument("--no-keyboard", action="store_true",
                     help="Keep the original keyboard sets, labels and input behavior.")
 parser.add_argument("--no-gamepad", action="store_true",
@@ -17,8 +23,22 @@ parser.add_argument("--no-gamepad", action="store_true",
 parser.add_argument("--start-button", type=int, choices=range(1, 33), metavar="N",
                     help="Confirm menu selections and pause active matches (1-32, default 8).")
 parser.add_argument("--select-button", type=int, choices=range(1, 33), metavar="N",
-                    help="Return from pause or quit from the main menu (1-32, default 7).")
+                    help="Use Escape at character select, return from pause, or quit (1-32, default 7).")
 args = parser.parse_args()
+
+def wait_before_exit():
+    if not sys.stdin.isatty():
+        return
+    if os.name == "nt":
+        import msvcrt
+        print("\nPress any key to exit . . .", end="", flush=True)
+        msvcrt.getwch()
+        print()
+    else:
+        input("\nPress Enter to exit . . .")
+
+if not args.no_pause:
+    atexit.register(wait_before_exit)
 if args.no_gamepad and (args.start_button or args.select_button):
     parser.error("--no-gamepad cannot be combined with button assignments")
 args.start_button = args.start_button or 8
@@ -26,10 +46,13 @@ args.select_button = args.select_button or 7
 if args.start_button == args.select_button:
     parser.error("Assign different numbers to --start-button and --select-button")
 
-root = Path(__file__).resolve().parent
+root = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 source = root / "DeathCargo.exe"
 target = root / "DeathCargo-Direct.exe"
-data = source.read_bytes()
+try:
+    data = source.read_bytes()
+except OSError as error:
+    raise SystemExit(f"Could not read {source}: {error.strerror}") from error
 if hashlib.sha256(data).hexdigest() != "568fa47825ccc813df8a28b34aa667457744dbd7d030fc8bfba311a5b86d2165":
     raise SystemExit("Unrecognized DeathCargo.exe. No changes made.")
 
@@ -274,7 +297,15 @@ def menu_runtime(runtime, *, keys=True, start=False):
     routine(0x50bc0, f"e88bffffff 85c0 74{len(body):02x} {body.hex()} 5f5b5e5d83c43cc3")
     return bytes(image)
 
-def window_runtime(runtime, toggle, buttons):
+BORDERLESS_CODE = bytes.fromhex(
+    "5356578b1d9875450085db0f84a2000000833da078450000755668a478450053"
+    "ff150817450085c00f84850000006af053ff152017450085c07478a3a0784500"
+    "25ffff307f0d00000080506af053ff15f41745006a00ff151017450089c66a01"
+    "ff15101745006a3450566a006a00eb3aff35a07845006af053ff15f4174500"
+    "c705a0784500000000008b35a47845008b3da8784500a1ac78450029f08b15"
+    "b078450029fa6a34525057566a0053ff152c1745005f5e5bc3")
+
+def window_runtime(runtime, toggle, buttons, toggle_revision=4):
     image = bytearray(runtime)
     if buttons:
         # Allow SC_CLOSE to post Quit and use WS_OVERLAPPEDWINDOW.
@@ -311,14 +342,63 @@ def window_runtime(runtime, toggle, buttons):
             "a900000040 752a 833dbc75450000 7426 c6052378450001 "
             "833dd075450000 750c 6a00 e8cedffeff 83c404 eb05 e8f4e5feff "
             "e9da15ffff a1c4754500 e9d40fffff")
+        if toggle_revision >= 2:
+            # Share the toggle between the window message and the menu key
+            # poll. The latch prevents both paths toggling on one press.
+            struct.pack_into("<I",image,0x1f8,0x4fe70)
+            assert not any(image[0x50da0:0x50e70])
+            code = bytes.fromhex(
+                "83ff0d 753e 81fb05010000 742f 81fb01010000 7427 81fb04010000 7526 "
+                "8b842480000000 a900000020 7418 a900000040 7505 e8a9010000 "
+                "e9ef15ffff c6052378450000 a1c4754500 e9e20fffff")
+            helper = bytes.fromhex(
+                "833dbc75450000 7431 803d2378450000 7528 c6052378450001 "
+                "6a0d ff15f0164500 833dd075450000 750b 6a00 e8ffddfeff "
+                "83c404 c3 e926e4feff c3")
+            if toggle_revision >= 3:
+                # Fall back to a borderless window if the native renderer
+                # declines fullscreen. Save its window style and bounds.
+                struct.pack_into("<I",image,0x1f8,0x4ff40)
+                struct.pack_into("<I",image,0x248,0x38c0)
+                helper = bytes.fromhex(
+                    "833dbc754500007444803d2378450000753bc60523784500016a0dff15f0164500"
+                    "833da078450000751c833dd07545000075156a00e8f6ddfeff83c404"
+                    "833dd0754500007507eb08e913e4feffc3")
+                image[0x50e80:0x50e80+len(BORDERLESS_CODE)] = BORDERLESS_CODE
+            if toggle_revision >= 4:
+                # The focused child window has its own system-key handler.
+                # Handle Alt+Enter there before Fusion looks up accelerators.
+                assert image[0x40b4d:0x40b52] == bytes.fromhex("a1bc754500")
+                struct.pack_into("<I",image,0x1f8,0x4ff80)
+                image[0x40b4d:0x40b52] = struct.pack("<Bi",0xe9,0x50f40-0x40b52)
+                dispatch = bytes.fromhex(
+                    "83ff0d 7522 81fe04010000 751a f7c300000020 7412 f7c300000040 7505 "
+                    "e8cefeffff e92bfcfeff a1bc754500 e9e1fbfeff")
+                image[0x50f40:0x50f40+len(dispatch)] = dispatch
+                helper = bytes.fromhex(
+                    "833dbc754500007428803d2378450000751fc60523784500016a0dff15f0164500"
+                    "833dd0754500007502eb24e92fe4feffc3")
+            image[0x50e30:0x50e30+len(helper)] = helper
         image[0x50c50:0x50c50+len(code)] = code
         # Consume the shortcut's Enter press in the fixed navigation poll.
         if image[0x50c40]:
             p = image.index(bytes.fromhex("ff15f0164500"),0x50bc0,0x50c40)
-            image[p:p+6] = struct.pack("<BiB",0xe8,0x50ce0-p-5,0x90)
+            poll = 0x50da0 if toggle_revision >= 2 else 0x50ce0
+            image[p:p+6] = struct.pack("<BiB",0xe8,poll-p-5,0x90)
             code = bytes.fromhex("ff742404 ff15f0164500 837c24040d 7517 "
                                  "803d2378450000 740e 6685c0 7807 c6052378450000 31c0 c20400")
-            image[0x50ce0:0x50ce0+len(code)] = code
+            if toggle_revision == 1:
+                # Poll Alt as well, since menu polling can precede dispatch.
+                code = bytes.fromhex(
+                    "ff742404 ff15f0164500 837c24040d 7526 50 6a12 ff15f0164500 "
+                    "6685c0 58 7815 803d2378450000 740e 6685c0 7807 "
+                    "c6052378450000 31c0 c20400")
+            elif toggle_revision >= 2:
+                code = bytes.fromhex(
+                    "ff742404 ff15f0164500 837c24040d 7533 50 6a12 ff15f0164500 "
+                    "6685c0 58 790d 66a90180 7407 e865000000 eb15 "
+                    "803d2378450000 740e 6685c0 7807 c6052378450000 31c0 c20400")
+            image[poll:poll+len(code)] = code
     assert len(image) == len(runtime)
     return bytes(image)
 
@@ -507,6 +587,8 @@ def package(runtime, blob):
     return bytes(image) + stream.ljust(capacity, b"\0") + blob[runtime_end:]
 
 def recognized(current):
+    if hashlib.sha256(current).hexdigest() == "e0d51a18ba3429e177db2bc510c0144c7474e9afcefcda9580e132ef9fffb66b":
+        return True
     if hashlib.sha256(current).hexdigest() == "a342fa5c3a4091e12cbc6ae379e995db931d3ef425ca7c97befcfddc2d93ff32":
         return True
     if hashlib.sha256(current).hexdigest() == "0aefbe24be0ace0119ab77c5b50a7690c3bf6f5cb0cbaf68fcc3772a83e7bd9a":
@@ -543,9 +625,18 @@ def recognized(current):
     if old[0x47c57] == 0xe9:
         candidate = menu_runtime(candidate, keys=bool(old[0x50c40]),
                                  start=bytes.fromhex("803d2078450001") in old[0x50bc0:0x50c40])
-    candidate = window_runtime(candidate, bool(old[0x50c50]), old[0x42b62]==0x90)
-    if bytes.fromhex("66817ef40304") in old[0x50950:0x509a0]:
+    revision = (4 if old[0x50f40] else 3 if old[0x50e80] else 2 if old[0x50e30]
+                else int(bytes.fromhex("6a12ff15f0164500") in old[0x50ce0:0x50d20]))
+    candidate = window_runtime(candidate, bool(old[0x50c50]), old[0x42b62]==0x90,
+                               toggle_revision=revision)
+    if bytes.fromhex("66817ef40304") in old[0x50950:0x509a0] or old[0x50fa1] == 3:
         candidate = back_runtime(candidate)
+    if old[0x50f80]:
+        candidate = character_select_runtime(candidate)
+    if old[0x50fa8]:
+        candidate = startup_fullscreen_runtime(candidate)
+    if old[0x50de8]:
+        candidate = gamepad_face_runtime(candidate)
     if old != candidate:
         return False
     return any(current == package(old, blob) for blob in (
@@ -561,6 +652,56 @@ def back_runtime(runtime):
         image[pos+4] = 3
     return bytes(image)
 
+def character_select_runtime(runtime):
+    image = bytearray(runtime)
+    # Match the character-select Escape event by its group shape and
+    # object 7 state (666). Stage select uses state 707 and is excluded.
+    original = image[0x50979:0x5097f]
+    assert original in (bytes.fromhex("66817ef40204"), bytes.fromhex("66817ef40304"))
+    code = bytes.fromhex("66817ef40209 7515 66837e1e07 750e 817e3e9a020000 7505"
+                         "e9f1f9ffff") + original + bytes.fromhex("e9d7f9ffff")
+    assert not any(image[0x50f80:0x50f80+len(code)])
+    image[0x50f80:0x50f80+len(code)] = code
+    image[0x50979:0x5097f] = struct.pack("<BiB",0xe9,0x50f80-0x5097e,0x90)
+    struct.pack_into("<I",image,0x1f8,0x4ffb0)
+    return bytes(image)
+
+def startup_fullscreen_runtime(runtime):
+    image = bytearray(runtime)
+    # After the title scene first receives focus, keep native fullscreen
+    # if active. Otherwise restore a normal window and fill the display.
+    assert image[0x1f5bc:0x1f5c2] == bytes.fromhex("5357894c2410")
+    assert not any(image[0x50fa8:0x51000])
+    struct.pack_into("<I",image,0x1f8,0x50000)
+    struct.pack_into("<I",image,0x248,0x38c0)
+    image[0x50e80:0x50e80+len(BORDERLESS_CODE)] = BORDERLESS_CODE
+    image[0x1f5bc:0x1f5c2] = struct.pack("<BiB",0xe9,0x50fa8-0x1f5c1,0x90)
+    code = bytes.fromhex(
+        "803db8784500007543a1bc75450083b8f0010000017535c605b878450001"
+        "833dd075450000752560a19875450050ff152817450085c0740e6a09"
+        "ff3598754500ff155c174500e88dfeffff615357894c2410e9c3e5fcff")
+    assert 0x50fa8+len(code) <= 0x51000
+    image[0x50fa8:0x50fa8+len(code)] = code
+    return bytes(image)
+
+def gamepad_face_runtime(runtime):
+    image = bytearray(runtime)
+    # The joystick loop puts direction in the low nibble of BL and the
+    # four physical buttons in the high nibble. Remap only the latter.
+    assert image[0x5093e:0x50943] == bytes.fromhex("e972edfcff")
+    assert not any(image[0x50de8:0x50e10])
+    image[0x5093e:0x50943] = struct.pack("<Bi",0xe9,0x50de8-0x50943)
+    code = bytes.fromhex("0fb6c3 c1e804 80e30f 0a98000e4500")
+    code += struct.pack("<Bi",0xe9,0x1f6b5-(0x50de8+len(code)+5))
+    image[0x50de8:0x50de8+len(code)] = code
+    # Xbox A, B, X, Y are the first four Windows joystick buttons.
+    # Fusion expects Strong, Fast, T.W., Lunge in increasing bit order.
+    image[0x50e00:0x50e10] = bytes(
+        sum(mapped for bit, mapped in enumerate((0x40,0x10,0x20,0x80)) if mask & (1 << bit))
+        for mask in range(16)
+    )
+    return bytes(image)
+
 runtime = base_runtime if args.no_gamepad else controller_runtime(args.start_button, args.select_button)
 blob = result
 if not args.no_keyboard:
@@ -572,6 +713,11 @@ if not args.no_menu_keys:
     runtime = back_runtime(runtime)
     blob = keyboard_data(back=True,presets=not args.no_keyboard)
 runtime = window_runtime(runtime, not args.no_alt_enter, not args.no_window_fixes)
+if not args.no_gamepad and not args.no_menu_keys:
+    runtime = character_select_runtime(runtime)
+runtime = startup_fullscreen_runtime(runtime)
+if not args.no_gamepad and not args.no_gamepad_remap:
+    runtime = gamepad_face_runtime(runtime)
 output = package(runtime, blob)
 assert zlib.decompress(output[runtime_start:]) == runtime
 assert output[1623922+len(output)-len(blob):] == blob[1623922:]
@@ -598,4 +744,10 @@ print("Fixed menu keys disabled" if args.no_menu_keys else "Menu arrows and Ente
 print("Original keyboard" if args.no_keyboard else "Keyboard presets and shared input enabled.")
 print("Original gamepad controls" if args.no_gamepad else
       f"D-pad enabled. Start ({args.start_button}) confirms menu selections and pauses matches. "
-      f"Select ({args.select_button}) returns from pause or quits from the main menu.")
+      f"Select ({args.select_button}) "
+      + ("returns to the main menu from a paused match and quits the game from the main menu."
+         if args.no_menu_keys else
+         "acts as Escape on the character selection screen, returns to the main menu from a paused match, "
+         "and quits the game from the main menu."))
+if not args.no_gamepad and not args.no_gamepad_remap:
+    print("Xbox face buttons: X Fast, Y Lunge, B Strong, A T.W.")
